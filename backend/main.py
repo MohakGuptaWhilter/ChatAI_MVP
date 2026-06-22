@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 
 import anthropic
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -114,16 +114,23 @@ async def chat_stream(req: ChatRequest):
         }})
         raise HTTPException(status_code=400, detail="Message blocked by content policy.")
 
+    # Read cached token count from the previous turn before mutating the window.
+    # trim_to_budget uses this to skip the count_tokens API call when the context
+    # is comfortably under the budget.
+    cached_count = await store.get_token_count(req.session_id)
+    
     await store.add_message(req.session_id, "user", req.message)
 
     messages = await store.get_messages(req.session_id)
+    token_count: int | None = None
     try:
-        messages = await llm.trim_to_budget(messages)
+        messages, token_count = await llm.trim_to_budget(messages, cached_count=cached_count)
     except Exception:
         messages = messages[-20:]
         while messages and messages[0]["role"] != "user":
             messages = messages[1:]
-    await store.update_context_window(req.session_id, messages)
+
+    await store.update_context_window(req.session_id, messages, token_count=token_count)
 
     _logger.info("chat_request", extra={"fields": {
         "session_id": req.session_id,
@@ -132,8 +139,9 @@ async def chat_stream(req: ChatRequest):
 
     async def event_stream():
         chunks: list[str] = []
+        usage_out: dict = {}
         try:
-            async for text in llm.stream_completion(messages):
+            async for text in llm.stream_completion(messages, usage_out=usage_out):
                 chunks.append(text)
                 yield f"data: {text.replace(chr(10), '\\n')}\n\n"
         except anthropic.RateLimitError:
@@ -151,6 +159,10 @@ async def chat_stream(req: ChatRequest):
             if response:
                 try:
                     await store.add_message(req.session_id, "assistant", response)
+                    # Persist the exact input-token count reported by the API so
+                    # the next turn can skip its count_tokens call when possible.
+                    if "input_tokens" in usage_out:
+                        await store.set_token_count(req.session_id, usage_out["input_tokens"])
                 except Exception:
                     _logger.error("assistant_save_failed", extra={"fields": {
                         "session_id": req.session_id,
@@ -161,6 +173,9 @@ async def chat_stream(req: ChatRequest):
 
 
 @app.get("/history/{session_id}")
-async def history(session_id: str):
-    rows = await get_history(session_id)
+async def history(
+    session_id: str,
+    limit: int = Query(default=100, ge=1, le=1000),
+):
+    rows = await get_history(session_id, limit=limit)
     return {"session_id": session_id, "messages": rows}

@@ -49,12 +49,28 @@ async def save_message(session_id: str, role: str, content: str) -> None:
     )
 
 
-async def get_history(session_id: str) -> list[dict]:
-    rows = await _get_pool().fetch(
-        "SELECT role, content, created_at FROM messages "
-        "WHERE session_id = $1 ORDER BY id ASC",
-        session_id,
-    )
+async def get_history(session_id: str, limit: int | None = None) -> list[dict]:
+    """
+    Fetch messages for a session in chronological order.
+    When limit is set, returns only the most recent `limit` rows — the LIMIT
+    is pushed into SQL so Postgres never materialises the full table scan.
+    """
+    if limit is not None:
+        # Subquery selects the last `limit` rows newest-first, outer query
+        # re-sorts them into chronological order.
+        rows = await _get_pool().fetch(
+            "SELECT role, content, created_at "
+            "FROM (SELECT id, role, content, created_at FROM messages "
+            "      WHERE session_id = $1 ORDER BY id DESC LIMIT $2) sub "
+            "ORDER BY id ASC",
+            session_id, limit,
+        )
+    else:
+        rows = await _get_pool().fetch(
+            "SELECT role, content, created_at FROM messages "
+            "WHERE session_id = $1 ORDER BY id ASC",
+            session_id,
+        )
     return [
         {
             "role": r["role"],
